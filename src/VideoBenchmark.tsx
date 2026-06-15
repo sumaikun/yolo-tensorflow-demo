@@ -17,7 +17,8 @@ const INPUT = 640;
 const NUM = 8400;
 const NUM_CLASSES = 2;
 const ATTRS = 4 + NUM_CLASSES; // [1, ATTRS, NUM] channel-major output
-const CONF = 0.3;
+const CONF_BALL = 0.3; // clase 0 - balón
+const CONF_RIM  = 0.5; // clase 1 - aro
 const IOU = 0.45;
 
 const MODELS = {
@@ -40,10 +41,8 @@ const FMT: Record<string, [number, number, number, number]> = {
   RGB: [0, 1, 2, 3], BGR: [2, 1, 0, 3],
 };
 
-// nitro-image's reported pixelFormat doesn't always match the actual byte order
-// (e.g. labels 'BGRA' but the bytes are RGBA). The frame-0 channel test sets this
-// flag from whichever R/B order gives the higher detection score, so the rest of
-// the run uses the correct order regardless of the (mis)reported format.
+// Channel order modes: 'auto' = A/B test on first 3 frames, 'rgb' = force RGB, 'bgr' = force BGR
+type ChannelMode = 'auto' | 'rgb' | 'bgr';
 let SWAP_RB = false;
 
 // Load a local frame natively via nitro-image (no file:// / Skia). Frames are
@@ -101,7 +100,8 @@ function decode(out: Float32Array): Det[] {
     const s1 = chw(out, 5, i);
     const cls = s1 > s0 ? 1 : 0;
     const score = s1 > s0 ? s1 : s0;
-    if (score < CONF) continue;
+    const threshold = cls === 0 ? CONF_BALL : CONF_RIM;
+    if (score < threshold) continue;
     let xc = chw(out, 0, i);
     let yc = chw(out, 1, i);
     let w = chw(out, 2, i);
@@ -163,6 +163,7 @@ export function VideoBenchmark() {
   const [imgUri, setImgUri] = React.useState<string | null>(null);
   const [dets, setDets] = React.useState<Det[]>([]);
   const [stats, setStats] = React.useState<Stats | null>(null);
+  const [channelMode, setChannelMode] = React.useState<ChannelMode>('auto');
   const runningRef = React.useRef(false);
 
   const runClip = React.useCallback(
@@ -170,10 +171,26 @@ export function VideoBenchmark() {
       if (model == null || runningRef.current) return;
       console.log('▶ runClip', c.name, 'count', c.count, 'model?', model != null);
       runningRef.current = true;
+
+      // Apply channel mode: force RGB/BGR or reset for auto-detection.
+      if (channelMode === 'rgb') {
+        SWAP_RB = true;
+      } else if (channelMode === 'bgr') {
+        SWAP_RB = false;
+      } else {
+        SWAP_RB = false; // auto will recalibrate below
+      }
+
       setClip(c);
       setDets([]);
       setStats(null);
       const infers: number[] = [];
+
+      // Accumulate A/B scores across the first CALIBRATION_FRAMES frames so the
+      // channel-order decision is based on a majority vote, not a single frame.
+      const CALIBRATION_FRAMES = 3;
+      let sumAsIs = 0;
+      let sumSwapped = 0;
 
       for (let i = 0; i < c.count; i++) {
         if (!runningRef.current) break;
@@ -182,6 +199,33 @@ export function VideoBenchmark() {
           if (i === 0) console.log('first frame path:', path);
           const { input, loadMs, preMs, fmt, rawLen, rw, rh } = await frameToInput(path);
 
+          // ── Calibration phase (frames 0-2, only in AUTO mode) ──
+          if (channelMode === 'auto' && i < CALIBRATION_FRAMES) {
+            if (i === 0) {
+              console.log(`RAW: ${rw}x${rh} bytes=${rawLen} expected=${INPUT * INPUT * 4} fmt=${fmt}`);
+            }
+            const swap = new Float32Array(input.length);
+            for (let k = 0; k < input.length; k += 3) {
+              swap[k]     = input[k + 2];
+              swap[k + 1] = input[k + 1];
+              swap[k + 2] = input[k];
+            }
+            const scoreAsIs    = maxScoreOf(new Float32Array(model.runSync([input.buffer])[0]));
+            const scoreSwapped = maxScoreOf(new Float32Array(model.runSync([swap.buffer])[0]));
+            sumAsIs    += scoreAsIs;
+            sumSwapped += scoreSwapped;
+            console.log(`CALIBRATION frame ${i}: as-is=${scoreAsIs.toFixed(3)} swapped=${scoreSwapped.toFixed(3)}`);
+
+            if (i === CALIBRATION_FRAMES - 1) {
+              SWAP_RB = sumSwapped > sumAsIs;
+              console.log(
+                `CHANNEL DECISION: sumAsIs=${sumAsIs.toFixed(3)} sumSwapped=${sumSwapped.toFixed(3)} ` +
+                `→ SWAP_RB=${SWAP_RB} (using ${SWAP_RB ? 'RGB' : 'BGR'} order)`,
+              );
+            }
+          }
+
+          // ── Normal inference with the decided channel order ──
           const t0 = performance.now();
           const out = new Float32Array(model.runSync([input.buffer])[0]);
           const infer = performance.now() - t0;
@@ -189,23 +233,6 @@ export function VideoBenchmark() {
           const kept = decode(out);
           infers.push(infer);
 
-          if (i === 0) {
-            // One-time diagnostics: buffer size (stride/padding?) + channel A/B test.
-            console.log(
-              `RAW: ${rw}x${rh} bytes=${rawLen} expected=${INPUT * INPUT * 4} fmt=${fmt}`,
-            );
-            const swap = new Float32Array(input.length);
-            for (let k = 0; k < input.length; k += 3) {
-              swap[k] = input[k + 2];
-              swap[k + 1] = input[k + 1];
-              swap[k + 2] = input[k];
-            }
-            const ms2 = maxScoreOf(new Float32Array(model.runSync([swap.buffer])[0]));
-            console.log(`CHANNEL TEST: as-is=${maxScore.toFixed(3)} swapped=${ms2.toFixed(3)}`);
-            // Lock in the better channel order for the rest of the run.
-            SWAP_RB = ms2 > maxScore;
-            console.log(`SWAP_RB=${SWAP_RB} → using ${SWAP_RB ? 'swapped (RGB)' : 'as-is'} order`);
-          }
           if (i < 3 || i % 25 === 0) {
             console.log(
               `frame ${i}: sampleRGB=${input[0].toFixed(2)},${input[1].toFixed(2)},${input[2].toFixed(2)} ` +
@@ -248,7 +275,7 @@ export function VideoBenchmark() {
       runningRef.current = false;
       setStats(s => (s ? { ...s, done: true } : s));
     },
-    [model],
+    [model, channelMode],
   );
 
   const back = () => {
@@ -283,6 +310,24 @@ export function VideoBenchmark() {
               </Pressable>
             );
           })}
+        </View>
+
+        {/* Channel order selector */}
+        <Text style={styles.sectionLabel}>Color channel order</Text>
+        <View style={styles.precRow}>
+          {(['auto', 'rgb', 'bgr'] as ChannelMode[]).map(mode => (
+            <Pressable
+              key={mode}
+              style={[styles.precBtn, channelMode === mode && styles.chanBtnActive]}
+              onPress={() => setChannelMode(mode)}>
+              <Text style={[styles.precText, channelMode === mode && styles.chanTextActive]}>
+                {mode.toUpperCase()}
+              </Text>
+              <Text style={styles.precMeta}>
+                {mode === 'auto' ? 'detect' : mode === 'rgb' ? 'force' : 'force'}
+              </Text>
+            </Pressable>
+          ))}
         </View>
 
         {CLIPS.map(c => (
@@ -359,14 +404,17 @@ const styles = StyleSheet.create({
   menu: { backgroundColor: '#000', padding: 20, paddingTop: 60, minHeight: '100%' },
   h: { color: '#fff', fontSize: 20, fontWeight: '800' },
   sub: { color: '#9f9', fontSize: 13, marginTop: 4, marginBottom: 20 },
+  sectionLabel: { color: '#6b7280', fontSize: 12, fontWeight: '700', marginBottom: 8, letterSpacing: 1 },
   precRow: { flexDirection: 'row', gap: 12, marginBottom: 20 },
   precBtn: {
     flex: 1, backgroundColor: '#1f2937', borderRadius: 12, padding: 16,
     alignItems: 'center', borderWidth: 2, borderColor: 'transparent',
   },
   precBtnActive: { borderColor: '#fbbf24', backgroundColor: '#2a2a1a' },
+  chanBtnActive: { borderColor: '#34d399', backgroundColor: '#0d2a1f' },
   precText: { color: '#9ca3af', fontSize: 18, fontWeight: '800' },
   precTextActive: { color: '#fbbf24' },
+  chanTextActive: { color: '#34d399' },
   precMeta: { color: '#6b7280', fontSize: 11, marginTop: 4 },
   clipBtn: { backgroundColor: '#1f2937', borderRadius: 12, padding: 18, marginBottom: 12 },
   disabled: { opacity: 0.4 },

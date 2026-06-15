@@ -82,6 +82,51 @@ You've successfully run and modified your React Native App. :partying_face:
 - If you want to add this new React Native code to an existing application, check out the [Integration guide](https://reactnative.dev/docs/integration-with-existing-apps).
 - If you're curious to learn more about React Native, check out the [docs](https://reactnative.dev/docs/getting-started).
 
+# Cargar frames en el dispositivo
+
+## iOS Simulator
+
+Los frames se copian automáticamente con el script incluido. Corre esto cada vez que reinstales la app:
+
+```bash
+bash copy-frames.sh
+```
+
+El script detecta el UUID actual de la app y copia los frames al lugar correcto. Tus frames deben estar en `~/Documents/frames_canlan/` con el formato `f0001.jpg ... f0300.jpg`.
+
+## iPhone físico (dispositivo real)
+
+Los frames se transfieren via **Finder**:
+
+1. Conecta el iPhone a la Mac con cable USB
+2. Abre **Finder** → clic en el iPhone en la barra lateral
+3. Ve a la pestaña **Archivos**
+4. Expande **RealtimeHoops**
+5. Arrastra tu carpeta de frames adentro — debe quedar así:
+
+```
+RealtimeHoops/
+  frames_canlan/
+    f0001.jpg
+    f0002.jpg
+    ...
+    f0300.jpg
+```
+
+6. Espera que termine la transferencia
+7. Abre la app en el iPhone y selecciona el clip
+
+> La carpeta debe llamarse exactamente `frames_canlan` — ese es el nombre configurado en `src/clips.ts`.
+
+## Android
+
+Los frames se cargan via `adb`:
+
+```bash
+adb push frames.tar /data/local/tmp/
+adb shell "run-as com.realtimehoops sh -c 'cd files && mkdir -p frames/CanlanIndoorSideHoopTripod_720p30_clip120-180 && tar xf /data/local/tmp/frames.tar -C frames/CanlanIndoorSideHoopTripod_720p30_clip120-180'"
+```
+
 # Troubleshooting
 
 If you're having issues getting the above steps to work, see the [Troubleshooting](https://reactnative.dev/docs/troubleshooting) page.

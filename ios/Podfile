@@ -1,3 +1,6 @@
+# Enable Core ML delegate for react-native-fast-tflite (uses iPhone Neural Engine)
+$EnableCoreMLDelegate = true
+
 # Resolve react_native_pods.rb with node to allow for hoisting
 require Pod::Executable.execute_command('node', ['-p',
   'require.resolve(
